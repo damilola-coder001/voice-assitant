@@ -176,3 +176,16 @@ def test_forwarded_ip_is_only_trusted_on_vercel(monkeypatch):
     assert client_ip(request) == "1.2.3.4"
     monkeypatch.setenv("VERCEL", "1")
     assert client_ip(request) == "9.9.9.9"
+
+
+@pytest.mark.asyncio
+async def test_provider_errors_are_masked(client, monkeypatch):
+    from app.services.elevenlabs import ElevenLabsError
+
+    async def broken_tts(**kwargs):
+        raise ElevenLabsError("ElevenLabs error (401): invalid key sk_live_SECRET123", status_code=401)
+
+    monkeypatch.setattr(speech.elevenlabs_service, "text_to_speech_bytes", broken_tts)
+    res = await client.post("/api/speech/tts?stream=false", json={"text": "hello"}, headers=await guest(client))
+    assert res.status_code == 502  # a provider 401 must not look like "you are logged out"
+    assert "SECRET123" not in res.text and "ElevenLabs" not in res.text

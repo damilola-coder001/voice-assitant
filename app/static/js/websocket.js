@@ -2,7 +2,7 @@
  * WebSocket Voice Client with Streaming Binary Audio, State Tracking, Heartbeat, and Interrupt Signals
  */
 
-import { api } from './api.js';
+import { api, errorMessageFrom, NETWORK_ERROR_MESSAGE } from './api.js';
 import { audioEngine } from './audio.js';
 
 export const ConnectionState = {
@@ -221,7 +221,7 @@ class VoiceWebSocketClient {
     } catch (err) {
       console.error('[WebSocket] Setup exception:', err);
       this.setState(ConnectionState.ERROR, err.message);
-      if (this.onError) this.onError(err.message);
+      if (this.onError) this.onError('Voice connection failed. Please refresh the page and try again.');
     }
   }
 
@@ -397,52 +397,54 @@ class VoiceWebSocketClient {
       this.onTurnStart({ type: 'turn_start', session_id: sessionId });
     }
 
-    const res = await fetch('/api/speech/turn', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${token}`,
-      },
-      body: JSON.stringify({
-        text: text,
-        session_id: sessionId,
-        persona_id: personaId || 'executive',
-        voice_id: voiceId || null,
-      }),
-      signal: this.httpTurnAbortController.signal,
-    });
+    let response;
+    try {
+      response = await fetch('/api/speech/turn', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          text: text,
+          session_id: sessionId,
+          persona_id: personaId || 'executive',
+          voice_id: voiceId || null,
+        }),
+        signal: this.httpTurnAbortController.signal,
+      });
 
-    let response = res;
-    if (response.status === 401) {
-      console.warn('[VoiceClient] Turn rejected (401). Auto-refreshing guest session...');
-      try {
-        if (!(await api.refreshToken())) await api.loginAsGuest();
-        response = await fetch('/api/speech/turn', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${api.getAccessToken()}`,
-          },
-          body: JSON.stringify({
-            text: text,
-            session_id: sessionId,
-            persona_id: personaId || 'executive',
-            voice_id: voiceId || null,
-          }),
-          signal: this.httpTurnAbortController.signal,
-        });
-      } catch (e) {
-        console.warn('Auto-guest retry error:', e);
+      if (response.status === 401) {
+        console.warn('[VoiceClient] Turn rejected (401). Auto-refreshing guest session...');
+        try {
+          if (!(await api.refreshToken())) await api.loginAsGuest();
+          response = await fetch('/api/speech/turn', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': `Bearer ${api.getAccessToken()}`,
+            },
+            body: JSON.stringify({
+              text: text,
+              session_id: sessionId,
+              persona_id: personaId || 'executive',
+              voice_id: voiceId || null,
+            }),
+            signal: this.httpTurnAbortController.signal,
+          });
+        } catch (e) {
+          if (controller.signal.aborted) throw e;
+          console.warn('Auto-guest retry error:', e);
+        }
       }
+    } catch (err) {
+      const timedOut = controller.signal.reason && controller.signal.reason.message === TURN_TIMEOUT_MESSAGE;
+      if (controller.signal.aborted && !timedOut) return; // interrupted by the user: nothing to report
+      throw new Error(timedOut ? TURN_TIMEOUT_MESSAGE : NETWORK_ERROR_MESSAGE);
     }
 
     if (!response.ok) {
-      let detail = `Voice turn failed (${response.status})`;
-      try {
-        const errJson = await response.json();
-        if (errJson.detail) detail = errJson.detail;
-      } catch (_) {}
-      throw new Error(detail);
+      throw new Error(await errorMessageFrom(response));
     }
 
     const data = await response.json();

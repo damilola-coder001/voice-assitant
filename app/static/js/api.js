@@ -2,6 +2,28 @@
  * Authenticated API Client with Automatic JWT Token Refresh
  */
 
+export const NETWORK_ERROR_MESSAGE = "Can't reach NORE right now. Check your connection and try again.";
+
+/**
+ * Turn an error response into a message fit to show people: our own 4xx messages pass through,
+ * validation lists and server/gateway failures (whose text may be internal) become plain sentences.
+ */
+export async function errorMessageFrom(response) {
+  let detail = null;
+  try {
+    detail = (await response.json()).detail;
+  } catch (_) {}
+  if (response.status === 422 || Array.isArray(detail)) {
+    return 'Some of that input was not accepted. Please shorten or check it and try again.';
+  }
+  if (response.status >= 500 || typeof detail !== 'string' || !detail) {
+    return response.status === 429
+      ? 'Too many requests. Please wait a moment and try again.'
+      : 'Something went wrong on our side. Please try again.';
+  }
+  return detail;
+}
+
 class ApiClient {
   constructor() {
     this.baseUrl = '/api';
@@ -41,7 +63,13 @@ class ApiClient {
       options.headers['Content-Type'] = 'application/json';
     }
 
-    let response = await fetch(url, options);
+    let response;
+    try {
+      response = await fetch(url, options);
+    } catch (err) {
+      if (err && err.name === 'AbortError') throw err;
+      throw new Error(NETWORK_ERROR_MESSAGE);
+    }
 
     // Attempt token refresh on 401
     if (response.status === 401 && !endpoint.includes('/auth/')) {
@@ -66,8 +94,7 @@ class ApiClient {
     }
 
     if (!response.ok) {
-      const errorData = await response.json().catch(() => ({ detail: response.statusText }));
-      throw new Error(errorData.detail || `Request failed (${response.status})`);
+      throw new Error(await errorMessageFrom(response));
     }
 
     // Check response type

@@ -582,5 +582,5 @@ async def handle_voice_turn(
                 websocket, db, session, full_reply_text, target_voice,
                 char_count, start_time,
                 reason="tts_error",
-                message=f"Audio synthesis note: {str(e)}",
+                message="Neural voice unavailable. Using browser voice synthesis.",
             )

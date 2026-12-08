@@ -1,3 +1,4 @@
+import logging
 from typing import Any, Dict, List
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -10,6 +11,7 @@ from app.security.rate_limiter import check_voice_call, client_ip
 from app.services.elevenlabs import elevenlabs_service
 from app.services.usage_tracker import usage_tracker
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/voices", tags=["Voices"])
 
 @router.get("", response_model=List[VoiceCatalogItem])
@@ -45,7 +47,8 @@ async def preview_voice(
         return Response(content=audio_bytes, media_type="audio/mpeg")
     except Exception as e:
         await usage_tracker.finish(db, usage, 0, 500)
+        logger.error(f"Voice preview failed: {e}", exc_info=True)
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Unable to generate voice preview: {str(e)}",
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Unable to play a voice preview right now. Please try again shortly.",
         )

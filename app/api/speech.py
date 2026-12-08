@@ -18,8 +18,6 @@ from app.security.dependencies import get_current_user
 from app.security.rate_limiter import check_voice_call, client_ip
 from app.services.conversational import conversational_engine
 from app.services.elevenlabs import (
-    ElevenLabsError,
-    ElevenLabsPermissionError,
     ElevenLabsQuotaExceededError,
     elevenlabs_service,
 )
@@ -110,21 +108,15 @@ async def text_to_speech(
             await finish()
             return Response(content=audio_bytes, media_type="audio/mpeg")
 
-    except ElevenLabsPermissionError as e:
-        await finish(500)
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"ElevenLabs Permission Error: {e.detail or str(e)}. Please grant required permissions to your API key.",
-        )
     except ElevenLabsQuotaExceededError as e:
+        logger.warning(f"TTS quota error: {e}")
         await finish(500)
-        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(e))
-    except ElevenLabsError as e:
-        await finish(500)
-        raise HTTPException(status_code=e.status_code, detail=str(e))
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="The voice limit has been reached. Please try again later.")
     except Exception as e:
+        # Provider and internal details stay in the log; a provider 401 must not look like a logged-out user.
+        logger.error(f"TTS failed: {e}", exc_info=True)
         await finish(500)
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Voice synthesis error: {str(e)}")
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="The voice service is unavailable right now. Please try again shortly.")
 
 from app.services.audio_validator import validate_audio_upload
 
@@ -159,7 +151,8 @@ async def speech_to_text(
             logger.debug(f"STT usage log note: {log_err}")
         return {"text": transcript}
     except Exception as e:
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Transcription failed: {str(e)}")
+        logger.error(f"STT failed: {e}", exc_info=True)
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="Sorry, I couldn't make out that audio. Please try again.")
 
 @router.post("/sts")
 async def speech_to_speech(
@@ -187,7 +180,8 @@ async def speech_to_speech(
         return Response(content=transformed_audio, media_type="audio/mpeg")
     except Exception as e:
         await usage_tracker.finish(db, usage, int((time.time() - start_time) * 1000), 500)
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Speech to speech failed: {str(e)}")
+        logger.error(f"STS failed: {e}", exc_info=True)
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="The voice service is unavailable right now. Please try again shortly.")
 
 
 @router.post("/turn")

@@ -214,7 +214,11 @@ try:
             return {"app": settings.APP_NAME, "status": "running", "docs": "/docs"}
 
 except BaseException as _startup_exc:
-    _err_msg = f"{type(_startup_exc).__name__}: {_startup_exc}"
+    import sys as _sys
+    import traceback
+
+    # Full details go to the server log only (Vercel function logs); visitors get a plain message.
+    print("Startup failed:\n" + "".join(traceback.format_exception(_startup_exc)), file=_sys.stderr)
 
     @app.get("/health")
     @app.get("/{path:path}")
@@ -223,6 +227,7 @@ except BaseException as _startup_exc:
             status_code=503,
             content={
                 "status": "startup_error",
-                "error": _err_msg,
+                # The real error is in the server log; it can contain paths or connection strings.
+                "error": "The service failed to start. Check the server logs.",
             },
         )
