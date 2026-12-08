@@ -12,6 +12,8 @@ from app.config import settings
 from app.database import AsyncSessionLocal
 from app.models.conversation import ConversationSession, Message
 from app.models.user import User
+from app.security.dependencies import get_fallback_guest_user, is_guest_email, load_token_user
+from app.security.rate_limiter import VOICE_LIMIT_MESSAGE, allow_voice_call, client_ip
 from app.security.tokens import decode_token
 from app.services.conversational import conversational_engine
 from app.services.elevenlabs import ElevenLabsQuotaExceededError, elevenlabs_service
@@ -25,6 +27,7 @@ router = APIRouter()
 
 MAX_TEXT_PAYLOAD_BYTES = 65536      # 64 KB limit
 MAX_BINARY_PAYLOAD_BYTES = 5242880  # 5 MB limit
+MAX_TURN_CHARACTERS = 4000
 WS_IDLE_TIMEOUT_SECONDS = 180.0     # 3 minutes idle timeout
 VALID_MESSAGE_TYPES = {"ping", "interrupt", "start_turn", "message"}
 
@@ -49,22 +52,16 @@ async def voice_websocket_endpoint(
         payload = decode_token(token, expected_type="access")
         if payload:
             try:
-                user_id = int(payload.sub)
                 async with AsyncSessionLocal() as db:
-                    user_res = await db.execute(
-                        select(User).where(User.id == user_id).options(selectinload(User.voice_preference))
-                    )
-                    user = user_res.scalar_one_or_none()
+                    user = await load_token_user(db, payload)
+                if user and payload.token_version != user.token_version:
+                    user = None
             except Exception:
-                user = None
+                user = get_fallback_guest_user() if is_guest_email(payload.email) else None
 
-    if not user or not user.is_active:
-        if not settings.ENABLE_AUTH:
-            from app.security.dependencies import get_fallback_guest_user
-            user = get_fallback_guest_user()
-        else:
-            await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Authentication failed")
-            return
+    if not user or not user.is_active or user.status == "suspended":
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Authentication failed")
+        return
 
     # Enforce connection limits (max per user and server-wide)
     can_connect, limit_reason = manager.can_connect(user.id)
@@ -166,6 +163,14 @@ async def voice_websocket_endpoint(
                     if not user_text or re.match(r"^\[.*?\]$", user_text):
                         continue
 
+                    if len(user_text) > MAX_TURN_CHARACTERS or not allow_voice_call(websocket, "turn"):
+                        await websocket.send_json({
+                            "type": "error",
+                            "error": "That message is too long."
+                            if len(user_text) > MAX_TURN_CHARACTERS else VOICE_LIMIT_MESSAGE,
+                        })
+                        continue
+
                     # Cancel any prior in-flight turn task
                     if active_turn_task and not active_turn_task.done():
                         manager.trigger_interrupt(websocket)
@@ -179,7 +184,7 @@ async def voice_websocket_endpoint(
                     manager.reset_interrupt(websocket)
 
                     active_turn_task = asyncio.create_task(
-                        handle_voice_turn(
+                        run_voice_turn(
                             websocket=websocket,
                             user=user,
                             user_text=user_text,
@@ -227,7 +232,7 @@ async def _finish_turn_with_browser_fallback(
     """
     latency_ms = int((time.time() - start_time) * 1000)
     assistant_msg_id = 2
-    session_id_val = getattr(session, "id", 1) or 1
+    session_id_val = session.id
     try:
         assistant_msg = Message(
             session_id=session_id_val,
@@ -260,6 +265,20 @@ async def _finish_turn_with_browser_fallback(
         "characters": char_count,
         "fallback": "browser_speech",
     })
+
+async def run_voice_turn(websocket: WebSocket, **kwargs):
+    """Run a turn, telling the client if it crashes so the UI never waits forever."""
+    try:
+        await handle_voice_turn(websocket=websocket, **kwargs)
+    except Exception as e:
+        logger.error(f"Voice turn failed: {e}", exc_info=True)
+        try:
+            await websocket.send_json({
+                "type": "error",
+                "error": "I couldn't complete that turn. Please try again.",
+            })
+        except Exception:
+            pass  # socket already closed
 
 async def handle_voice_turn(
     websocket: WebSocket,
@@ -305,13 +324,13 @@ async def handle_voice_turn(
                 session = s_res.scalar_one()
             except Exception as e:
                 logger.debug(f"WS session DB note: {e}")
-                session = ConversationSession(id=1, user_id=user.id, title=user_text[:40], persona_id=persona_id)
+                session = ConversationSession(user_id=user.id, title=user_text[:40], persona_id=persona_id)
 
         # Save user message
         user_msg_id = 1
         try:
             user_msg = Message(
-                session_id=session.id or 1,
+                session_id=session.id,
                 role="user",
                 content=user_text,
                 characters_count=len(user_text),
@@ -331,7 +350,7 @@ async def handle_voice_turn(
         # Notify client we are processing
         await websocket.send_json({
             "type": "turn_start",
-            "session_id": session.id or 1,
+            "session_id": session.id,
             "user_message_id": user_msg_id,
         })
 
@@ -436,19 +455,7 @@ async def handle_voice_turn(
         stability = user.voice_preference.stability if user.voice_preference else 0.5
         similarity_boost = user.voice_preference.similarity_boost if user.voice_preference else 0.75
 
-        # Check user quota
         char_count = len(full_reply_text)
-        has_quota = True
-        try:
-            has_quota = await usage_tracker.check_quota(db, user, requested_characters=char_count)
-        except Exception:
-            has_quota = True
-        if not has_quota:
-            await websocket.send_json({
-                "type": "error",
-                "message": "Daily voice quota reached. Response text generated, but audio synthesis skipped.",
-            })
-            return
 
         # If ElevenLabs quota recently failed, skip the doomed TTS attempt and
         # go straight to the browser-speech fallback (saves a failed round-trip
@@ -461,6 +468,18 @@ async def handle_voice_turn(
                 char_count, start_time,
                 reason="quota_exceeded",
                 message="ElevenLabs voice quota is currently exhausted. Using browser voice synthesis.",
+            )
+            return
+
+        usage = await usage_tracker.reserve(
+            db, user, client_ip(websocket), "ws_voice_stream", char_count, target_voice
+        )
+        if not usage:
+            await _finish_turn_with_browser_fallback(
+                websocket, db, session, full_reply_text, target_voice,
+                char_count, start_time,
+                reason="daily_limit",
+                message="Daily voice limit reached. Using browser voice synthesis.",
             )
             return
 
@@ -520,7 +539,7 @@ async def handle_voice_turn(
             assistant_msg_id = 2
             try:
                 assistant_msg = Message(
-                    session_id=session.id or 1,
+                    session_id=session.id,
                     role="assistant",
                     content=full_reply_text,
                     characters_count=char_count,
@@ -533,25 +552,13 @@ async def handle_voice_turn(
             except Exception:
                 pass
 
-            # Log usage
-            try:
-                await usage_tracker.log_usage(
-                    db=db,
-                    user_id=user.id,
-                    operation="ws_voice_stream",
-                    character_count=char_count,
-                    voice_id=target_voice,
-                    latency_ms=latency_ms,
-                    status_code=200,
-                )
-            except Exception:
-                pass
+            await usage_tracker.finish(db, usage, latency_ms)
 
             # Signal turn completion
             await websocket.send_json({
                 "type": "turn_complete",
                 "message_id": assistant_msg_id,
-                "session_id": getattr(session, "id", 1) or 1,
+                "session_id": session.id,
                 "latency_ms": latency_ms,
                 "chunks_sent": chunks_sent,
                 "characters": char_count,
@@ -560,6 +567,7 @@ async def handle_voice_turn(
         except ElevenLabsQuotaExceededError as e:
             logger.warning(f"ElevenLabs voice quota reached during stream: {e}")
             _LAST_QUOTA_FAILURE_TS = time.time()
+            await usage_tracker.finish(db, usage, int((time.time() - start_time) * 1000), 429)
             await _finish_turn_with_browser_fallback(
                 websocket, db, session, full_reply_text, target_voice,
                 char_count, start_time,
@@ -569,6 +577,7 @@ async def handle_voice_turn(
 
         except Exception as e:
             logger.warning(f"Voice synthesis error during stream: {e}")
+            await usage_tracker.finish(db, usage, int((time.time() - start_time) * 1000), 500)
             await _finish_turn_with_browser_fallback(
                 websocket, db, session, full_reply_text, target_voice,
                 char_count, start_time,

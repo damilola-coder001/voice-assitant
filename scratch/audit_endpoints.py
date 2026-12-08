@@ -10,7 +10,7 @@ def run_audit():
     # 1. Login
     req = urllib.request.Request(
         f"{BASE}/api/auth/login",
-        data=json.dumps({"email": "user@nore.ai", "password": "NoreUser#2026!Client"}).encode(),
+        data=json.dumps({"email": "user@nore.ai", "password": "REDACTED"}).encode(),
         headers={"Content-Type": "application/json"}
     )
     with urllib.request.urlopen(req) as resp:

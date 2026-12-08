@@ -1,34 +1,22 @@
 import asyncio
 import os
 from typing import AsyncGenerator
+
+# Must be set before the app is imported: the WebSocket and startup code use the app's own engine.
+os.environ["DATABASE_URL"] = "sqlite+aiosqlite:///:memory:"
+os.environ["OWNER_INITIAL_EMAIL"] = ""
+
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import settings
-from app.database import Base, get_db
+from app.database import AsyncSessionLocal as TestSessionLocal, Base, engine as test_engine, get_db
 from app.main import app
 from app.models.user import RoleEnum, User, UserVoicePreference
 from app.security.passwords import hash_password
 from app.security.rate_limiter import rate_limiter
 from app.security.tokens import create_access_token
-
-# Use in-memory SQLite database for test isolation
-TEST_DATABASE_URL = "sqlite+aiosqlite:///:memory:"
-
-# Ensure RBAC and Auth validations are active during test suite runs to verify underlying policy integrity
-settings.ENABLE_RBAC = True
-settings.ENABLE_AUTH = True
-
-test_engine = create_async_engine(TEST_DATABASE_URL, echo=False)
-TestSessionLocal = async_sessionmaker(
-    bind=test_engine,
-    class_=AsyncSession,
-    expire_on_commit=False,
-    autocommit=False,
-    autoflush=False,
-)
 
 async def override_get_db() -> AsyncGenerator[AsyncSession, None]:
     async with TestSessionLocal() as session:

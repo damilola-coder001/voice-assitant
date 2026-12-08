@@ -110,15 +110,16 @@ async def test_logout_invalidates_session(client: AsyncClient, test_user: User):
     assert "Session has been revoked" in rejected_res.json()["detail"]
 
 @pytest.mark.asyncio
-async def test_password_reset_flow(client: AsyncClient, test_user: User):
+async def test_password_reset_flow(client: AsyncClient, test_user: User, db_session):
     # 1. Request reset
     req_res = await client.post(
         "/api/auth/password-reset/request",
         json={"email": test_user.email},
     )
     assert req_res.status_code == 200
-    reset_token = req_res.json().get("debug_reset_token")
-    assert reset_token is not None
+    assert "debug_reset_token" not in req_res.json()
+    await db_session.refresh(test_user)
+    reset_token = test_user.password_reset_token
 
     # 2. Confirm reset
     confirm_res = await client.post(
@@ -140,5 +141,5 @@ async def test_guest_login_instant_access(client: AsyncClient):
     assert res.status_code == 200
     data = res.json()
     assert "access_token" in data
-    assert data["user"]["email"] == "guest@nore.ai"
+    assert data["user"]["email"].endswith("@guest.nore.ai")
 

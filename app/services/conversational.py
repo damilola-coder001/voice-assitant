@@ -221,12 +221,10 @@ class ConversationalEngine:
             persona_id=persona_id,
         )
 
-        # Stream words/phrases with slight cadence to simulate real-time conversational thinking
+        # The reply is already complete; callers join these chunks, so no artificial delay.
         words = full_text.split(" ")
         for i in range(0, len(words), 3):
-            chunk = " ".join(words[i:i+3]) + " "
-            yield chunk
-            await asyncio.sleep(0.02)
+            yield " ".join(words[i:i+3]) + " "
 
     async def generate_reply(
         self,
@@ -343,47 +341,54 @@ class ConversationalEngine:
                         contents.append({"role": r, "parts": [{"text": c}]})
                 contents.append({"role": "user", "parts": [{"text": user_message}]})
 
-                models_to_try = ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3-flash-preview", "gemini-2.5-flash-lite"]
-                for model_name in models_to_try:
+                # Measured: flash-lite median ~1s with a ~25% tail of 3-5s; flash-preview median ~5s, tail 15s.
+                # So a stalled lite call is best retried once before falling back to the slow preview model.
+                models_to_try = [("gemini-3.1-flash-lite", 3.0), ("gemini-3.1-flash-lite", 5.0), ("gemini-3-flash-preview", 8.0)]
+                for model_name, model_timeout in models_to_try:
                     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={gemini_key}"
-                    async with httpx.AsyncClient(timeout=20.0) as client:
-                        res = await client.post(
-                            url,
-                            json={
-                                "system_instruction": {
-                                    "parts": [
-                                        {
-                                            "text": (
-                                                f"{system_prompt}\n"
-                                                "CRITICAL INSTRUCTIONS FOR NATURAL CONVERSATIONAL VOICE OUTPUT:\n"
-                                                "Answer directly, conversationally, and concisely for voice output. "
-                                                "Never vocalize internal status, thoughts, or processing states (e.g. 'Processing...', 'Let me think', 'Searching...', 'Analyzing...', 'One moment...', 'Here is what I found...'). "
-                                                "Speak only the final answer directly without robotic preambles, asterisks, or markdown lists."
-                                            )
-                                        }
-                                    ]
+                    try:
+                        async with httpx.AsyncClient(timeout=model_timeout) as client:
+                            res = await client.post(
+                                url,
+                                json={
+                                    "system_instruction": {
+                                        "parts": [
+                                            {
+                                                "text": (
+                                                    f"{system_prompt}\n"
+                                                    "CRITICAL INSTRUCTIONS FOR NATURAL CONVERSATIONAL VOICE OUTPUT:\n"
+                                                    "Answer directly, conversationally, and concisely for voice output. "
+                                                    "Never vocalize internal status, thoughts, or processing states (e.g. 'Processing...', 'Let me think', 'Searching...', 'Analyzing...', 'One moment...', 'Here is what I found...'). "
+                                                    "Speak only the final answer directly without robotic preambles, asterisks, or markdown lists."
+                                                )
+                                            }
+                                        ]
+                                    },
+                                    "contents": contents,
+                                    "generationConfig": {
+                                        "temperature": temperature,
+                                        "maxOutputTokens": 300,
+                                        "thinkingConfig": {"thinkingBudget": 0},
+                                    },
                                 },
-                                "contents": contents,
-                                "generationConfig": {
-                                    "temperature": temperature,
-                                    "maxOutputTokens": 300,
-                                    "thinkingConfig": {"thinkingBudget": 0},
-                                },
-                            },
-                        )
-                        if res.status_code == 200:
-                            data = res.json()
-                            candidates = data.get("candidates", [])
-                            if candidates:
-                                parts = candidates[0].get("content", {}).get("parts", [])
-                                text_chunks = [p.get("text", "") for p in parts if p.get("text")]
-                                if text_chunks:
-                                    return "".join(text_chunks).strip()
-                        elif res.status_code in (404, 429, 500, 502, 503, 504):
-                            logger.warning(f"Gemini {model_name} returned status {res.status_code}, trying next fallback model...")
-                            continue
-                        else:
-                            logger.warning(f"Gemini API returned status {res.status_code}: {res.text[:200]}")
+                            )
+                    except httpx.HTTPError as e:
+                        # Try the next model: a stalled one must not cost the caller the whole chain.
+                        logger.warning(f"Gemini {model_name} request failed ({type(e).__name__}), trying next fallback model...")
+                        continue
+                    if res.status_code == 200:
+                        data = res.json()
+                        candidates = data.get("candidates", [])
+                        if candidates:
+                            parts = candidates[0].get("content", {}).get("parts", [])
+                            text_chunks = [p.get("text", "") for p in parts if p.get("text")]
+                            if text_chunks:
+                                return "".join(text_chunks).strip()
+                    elif res.status_code in (404, 429, 500, 502, 503, 504):
+                        logger.warning(f"Gemini {model_name} returned status {res.status_code}, trying next fallback model...")
+                        continue
+                    else:
+                        logger.warning(f"Gemini API returned status {res.status_code}: {res.text[:200]}")
             except Exception as e:
                 logger.warning(f"External Gemini LLM error: {e}")
 

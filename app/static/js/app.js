@@ -8,6 +8,10 @@ import { voiceWs } from './websocket.js';
 import { chatManager } from './chat.js';
 import { adminController } from './admin.js';
 
+// Escape text from the LLM, web search or speech before it goes into innerHTML.
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+const safeUrl = (u) => (/^https?:\/\//i.test(u || '') ? esc(u) : '#');
+
 export const ConversationState = {
   IDLE: 'IDLE',
   STARTING: 'STARTING',
@@ -30,7 +34,7 @@ class App {
     this.isSpeaking = false;
     this.isThinking = false;
     this.recognition = null;
-    this.activeBrowserTranscript = '';
+    this.resetBrowserTranscript();
   }
 
   async init() {
@@ -62,11 +66,11 @@ class App {
   async autoGuestLogin() {
     try {
       const authData = await api.loginAsGuest();
-      this.currentUser = (authData && authData.user) ? authData.user : { full_name: 'Guest Tester', email: 'guest@nore.ai', role: 'user' };
+      this.currentUser = (authData && authData.user) ? authData.user : { full_name: 'Guest', role: 'user' };
       this.onUserAuthenticated();
     } catch (err) {
       console.warn('Guest login fallback note:', err);
-      this.currentUser = { full_name: 'Guest Tester', email: 'guest@nore.ai', role: 'user' };
+      this.currentUser = { full_name: 'Guest', role: 'user' };
       this.onUserAuthenticated();
     }
   }
@@ -219,7 +223,7 @@ class App {
         this.setConversationState(ConversationState.LISTENING);
         audioEngine.resumeVad();
         audioEngine.playChime('listening');
-        this.activeBrowserTranscript = '';
+        this.resetBrowserTranscript();
         const ticker = document.querySelector('#transcript-ticker');
         if (ticker) {
           ticker.innerHTML = '<span style="color: var(--status-listening-glow); font-weight: 500;">● Listening... Speak whenever you\'re ready</span>';
@@ -305,7 +309,7 @@ class App {
       this.isSpeaking = true;
       const ticker = document.querySelector('#transcript-ticker');
       if (ticker) {
-        ticker.innerHTML = `<strong>Assistant:</strong> ${text}`;
+        ticker.innerHTML = `<strong>Assistant:</strong> ${esc(text)}`;
       }
       this.setConversationState(ConversationState.SPEAKING);
     };
@@ -317,6 +321,8 @@ class App {
       console.log('[App] Voice stream fallback to browser speech synthesis:', data.reason);
       if (data.reason === 'quota_exceeded') {
         this.showToast('ElevenLabs voice quota exhausted — speaking with browser voice instead.', 'info');
+      } else if (data.reason === 'daily_limit') {
+        this.showToast('Daily voice limit reached — speaking with browser voice instead.', 'info');
       } else {
         this.showToast('Neural voice unavailable — speaking with browser voice instead.', 'info');
       }
@@ -432,32 +438,49 @@ class App {
     }
 
     // Browser SpeechRecognition for real-time live captions
-    this.activeBrowserTranscript = '';
+    this.resetBrowserTranscript();
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (SpeechRecognition) {
       try {
         if (this.recognition) {
           try { this.recognition.stop(); } catch (_) {}
         }
-        this.recognition = new SpeechRecognition();
-        this.recognition.continuous = true;
-        this.recognition.interimResults = true;
-        this.recognition.lang = 'en-US';
+        const rec = new SpeechRecognition();
+        this.recognition = rec;
+        this.recognitionResultCount = 0;
+        this.transcriptBase = 0;
+        this.recognitionBlocked = false;
+        rec.continuous = true;
+        rec.interimResults = true;
+        rec.lang = 'en-US';
+        // Browsers end recognition after silence or ~60s; restart it while the conversation is on.
+        rec.onend = () => {
+          if (!this.conversationActive || this.recognition !== rec || this.recognitionBlocked) return;
+          this.recognitionResultCount = 0;
+          this.transcriptBase = 0;
+          setTimeout(() => {
+            if (this.conversationActive && this.recognition === rec) {
+              try { rec.start(); } catch (_) {}
+            }
+          }, 250);
+        };
         this.recognition.onresult = (event) => {
+          this.recognitionResultCount = event.results.length;
           let fullText = '';
-          for (let i = 0; i < event.results.length; i++) {
+          for (let i = this.transcriptBase; i < event.results.length; i++) {
             fullText += event.results[i][0].transcript;
           }
           this.activeBrowserTranscript = fullText.trim();
           if (this.state === ConversationState.LISTENING && this.activeBrowserTranscript) {
             const liveTicker = document.querySelector('#transcript-ticker');
             if (liveTicker) {
-              liveTicker.innerHTML = `<strong>You:</strong> ${this.activeBrowserTranscript}`;
+              liveTicker.innerHTML = `<strong>You:</strong> ${esc(this.activeBrowserTranscript)}`;
             }
           }
         };
         this.recognition.onerror = (e) => {
           console.debug('Browser speech recognition notice:', e.error);
+          if (e.error === 'not-allowed' || e.error === 'service-not-allowed') this.recognitionBlocked = true;
         };
         this.recognition.start();
       } catch (e) {
@@ -470,6 +493,8 @@ class App {
       await audioEngine.startContinuousListening({
         onSpeechStart: () => {
           if (this.state === ConversationState.LISTENING) {
+            // Drop caption text heard before the user spoke (e.g. the tail of NORE's own voice).
+            this.resetBrowserTranscript();
             this.setConversationState(ConversationState.LISTENING, 'Hearing speech...');
           }
         },
@@ -575,7 +600,7 @@ class App {
         // Return cleanly to listening without annoying the user
         this.setConversationState(ConversationState.LISTENING);
         audioEngine.resumeVad();
-        this.activeBrowserTranscript = '';
+        this.resetBrowserTranscript();
         if (ticker) {
           ticker.innerHTML = '<span style="color: var(--status-listening-glow); font-weight: 500;">● Listening... Speak whenever you\'re ready</span>';
         }
@@ -584,10 +609,17 @@ class App {
     }
 
     // Valid speech obtained! Transition to THINKING and submit to AI
-    this.activeBrowserTranscript = '';
+    this.resetBrowserTranscript();
     this.isThinking = true;
     this.setConversationState(ConversationState.THINKING);
     await this.submitVoiceTurn(recognizedText);
+  }
+
+  resetBrowserTranscript() {
+    this.activeBrowserTranscript = '';
+    // Continuous recognition keeps every result since it started: only read results after this point,
+    // so the next turn doesn't resend the last one (or NORE's own voice picked up by the mic).
+    this.transcriptBase = this.recognitionResultCount || 0;
   }
 
   handleBargeIn() {
@@ -603,7 +635,7 @@ class App {
     if (this.conversationActive) {
       this.setConversationState(ConversationState.LISTENING, 'Interrupted');
       audioEngine.resumeVad();
-      this.activeBrowserTranscript = '';
+      this.resetBrowserTranscript();
       const ticker = document.querySelector('#transcript-ticker');
       if (ticker) {
         ticker.innerHTML = '<span style="color: var(--status-listening-glow); font-weight: 500;">● Interrupted assistant. Listening to your question...</span>';
@@ -616,7 +648,7 @@ class App {
   async submitVoiceTurn(text) {
     const ticker = document.querySelector('#transcript-ticker');
     if (ticker) {
-      ticker.innerHTML = `<strong>You:</strong> ${text}`;
+      ticker.innerHTML = `<strong>You:</strong> ${esc(text)}`;
     }
 
     try {
@@ -813,10 +845,6 @@ class App {
           const confirmForm = document.querySelector('#form-reset-confirm');
           if (confirmForm) {
             confirmForm.style.display = 'block';
-            if (res.debug_reset_token) {
-              const tokenInput = document.querySelector('#reset-confirm-token');
-              if (tokenInput) tokenInput.value = res.debug_reset_token;
-            }
           }
         } catch (err) {
           this.showToast(err.message, 'error');
@@ -1137,16 +1165,16 @@ class App {
       .map((s) => {
         const tierBadge = s.is_primary_source
           ? '<span class="source-credibility-tier" style="background: rgba(16,185,129,0.2); color: #34D399;">Primary Source</span>'
-          : `<span class="source-credibility-tier">${(s.credibility_tier || 'source').toUpperCase()}</span>`;
-        const pubDate = s.published_date ? `<span style="font-size:0.7rem; color: var(--text-muted); margin-left: 0.35rem;">• ${s.published_date}</span>` : '';
+          : `<span class="source-credibility-tier">TIER ${esc(s.credibility_tier ?? '?')}</span>`;
+        const pubDate = s.published_date ? `<span style="font-size:0.7rem; color: var(--text-muted); margin-left: 0.35rem;">• ${esc(s.published_date)}</span>` : '';
         return `
-          <a href="${s.url}" target="_blank" rel="noopener noreferrer" class="source-card">
+          <a href="${safeUrl(s.url)}" target="_blank" rel="noopener noreferrer" class="source-card">
             <div style="display: flex; align-items: center; justify-content: space-between;">
-              <span class="source-publisher-badge">${s.publisher || 'Verified Web Source'}</span>
+              <span class="source-publisher-badge">${esc(s.publisher || 'Verified Web Source')}</span>
               ${tierBadge}
             </div>
-            <div class="source-title">${s.title} ${pubDate}</div>
-            <div class="source-snippet">${s.snippet || ''}</div>
+            <div class="source-title">${esc(s.title)} ${pubDate}</div>
+            <div class="source-snippet">${esc(s.snippet)}</div>
           </a>
         `;
       })
@@ -1187,11 +1215,11 @@ class App {
         <div class="factcheck-header">
           <div style="font-size: 0.84rem; font-weight: 600; color: var(--gold-bright); letter-spacing: 0.04em;">FACT-CHECK VERIFICATION</div>
           <span class="verdict-badge ${verdictClass}">
-            ${factCheck.verdict}
+            ${esc(factCheck.verdict)}
           </span>
         </div>
         <div style="font-size: 0.9rem; font-weight: 600; color: var(--text-primary); margin-bottom: 0.4rem;">
-          "${factCheck.claim}"
+          "${esc(factCheck.claim)}"
         </div>
         <div class="confidence-bar-wrapper">
           <span style="font-size: 0.76rem; color: var(--text-secondary); min-width: 90px;">Confidence: ${confPct}%</span>
@@ -1200,7 +1228,7 @@ class App {
           </div>
         </div>
         <div style="font-size: 0.8rem; color: var(--text-secondary); line-height: 1.4;">
-          ${factCheck.explanation}
+          ${esc(factCheck.explanation)}
         </div>
       </div>
     `;
@@ -1215,11 +1243,11 @@ class App {
         (item) => `
         <div class="briefing-item-card">
           <div class="briefing-item-header">
-            <span>${item.domain_label || item.domain}</span>
+            <span>${esc(item.domain_label || item.domain)}</span>
             ${item.importance === 'critical' ? '<span style="color: #F87171; margin-left: auto; font-size: 0.7rem; font-weight: 700;">CRITICAL</span>' : ''}
           </div>
-          <div class="briefing-item-headline">${item.headline}</div>
-          <div class="briefing-item-summary">${item.summary}</div>
+          <div class="briefing-item-headline">${esc(item.headline)}</div>
+          <div class="briefing-item-summary">${esc(item.summary)}</div>
         </div>
       `
       )

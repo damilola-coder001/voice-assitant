@@ -30,4 +30,4 @@ class STSRequest(BaseModel):
 
 class VoicePreviewRequest(BaseModel):
     voice_id: str
-    text: Optional[str] = "Hello! This is a preview of my voice generated with ElevenLabs."
+    text: Optional[str] = Field("Hello! This is a preview of my voice generated with ElevenLabs.", max_length=300)

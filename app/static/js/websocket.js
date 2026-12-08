@@ -2,6 +2,7 @@
  * WebSocket Voice Client with Streaming Binary Audio, State Tracking, Heartbeat, and Interrupt Signals
  */
 
+import { api } from './api.js';
 import { audioEngine } from './audio.js';
 
 export const ConnectionState = {
@@ -11,6 +12,9 @@ export const ConnectionState = {
   RECONNECTING: 'reconnecting',
   ERROR: 'error',
 };
+
+const TURN_TIMEOUT_MS = 45000;
+const TURN_TIMEOUT_MESSAGE = 'NORE took too long to respond. Please try again.';
 
 class VoiceWebSocketClient {
   constructor() {
@@ -27,6 +31,7 @@ class VoiceWebSocketClient {
     this.useHttpFallback = false;
     this.hasOpenedOnce = false;
     this.httpTurnAbortController = null;
+    this.turnTimer = null;
 
     // Callbacks
     this.onStateChange = null;
@@ -189,7 +194,8 @@ class VoiceWebSocketClient {
           });
 
           clearTimeout(this.reconnectTimer);
-          this.reconnectTimer = setTimeout(() => {
+          this.reconnectTimer = setTimeout(async () => {
+            await api.getMe().catch(() => {}); // renews an expired token, which the server rejects
             const currentToken = localStorage.getItem('access_token') || this.token;
             if (currentToken && currentToken !== 'null' && !this.isManualDisconnect) {
               console.log(`[WebSocket] Reconnecting (attempt ${this.reconnectAttempts}/${this.maxReconnectAttempts})...`);
@@ -259,7 +265,18 @@ class VoiceWebSocketClient {
     }
   }
 
+  armTurnTimeout() {
+    clearTimeout(this.turnTimer);
+    this.turnTimer = setTimeout(() => {
+      this.interrupt();
+      if (this.onError) this.onError(TURN_TIMEOUT_MESSAGE);
+    }, TURN_TIMEOUT_MS);
+  }
+
   handleJsonMessage(msg) {
+    if (['text_response', 'turn_complete', 'interrupted', 'voice_stream_error', 'error'].includes(msg.type)) {
+      clearTimeout(this.turnTimer);
+    }
     switch (msg.type) {
       case 'ready':
         this.setState(ConnectionState.CONNECTED);
@@ -355,6 +372,7 @@ class VoiceWebSocketClient {
       }
     }
 
+    this.armTurnTimeout();
     this.ws.send(JSON.stringify({
       type: 'start_turn',
       text: text,
@@ -370,7 +388,10 @@ class VoiceWebSocketClient {
         this.httpTurnAbortController.abort();
       } catch (_) {}
     }
-    this.httpTurnAbortController = new AbortController();
+    const controller = new AbortController();
+    this.httpTurnAbortController = controller;
+    // Aborting an already finished request is a no-op, so this timer needs no cleanup.
+    setTimeout(() => controller.abort(new Error(TURN_TIMEOUT_MESSAGE)), TURN_TIMEOUT_MS);
 
     if (this.onTurnStart) {
       this.onTurnStart({ type: 'turn_start', session_id: sessionId });
@@ -395,28 +416,21 @@ class VoiceWebSocketClient {
     if (response.status === 401) {
       console.warn('[VoiceClient] Turn rejected (401). Auto-refreshing guest session...');
       try {
-        const guestRes = await fetch('/api/auth/guest', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-        if (guestRes.ok) {
-          const guestData = await guestRes.json();
-          if (guestData && guestData.access_token) {
-            localStorage.setItem('access_token', guestData.access_token);
-            if (guestData.refresh_token) localStorage.setItem('refresh_token', guestData.refresh_token);
-            response = await fetch('/api/speech/turn', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'Authorization': `Bearer ${guestData.access_token}`,
-              },
-              body: JSON.stringify({
-                text: text,
-                session_id: sessionId,
-                persona_id: personaId || 'executive',
-                voice_id: voiceId || null,
-              }),
-              signal: this.httpTurnAbortController.signal,
-            });
-          }
-        }
+        if (!(await api.refreshToken())) await api.loginAsGuest();
+        response = await fetch('/api/speech/turn', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${api.getAccessToken()}`,
+          },
+          body: JSON.stringify({
+            text: text,
+            session_id: sessionId,
+            persona_id: personaId || 'executive',
+            voice_id: voiceId || null,
+          }),
+          signal: this.httpTurnAbortController.signal,
+        });
       } catch (e) {
         console.warn('Auto-guest retry error:', e);
       }
@@ -433,17 +447,22 @@ class VoiceWebSocketClient {
 
     const data = await response.json();
 
-    if (data.tech_intent && this.onTechIntent) {
-      this.onTechIntent(data.tech_intent);
-    }
-    if (data.tech_sources && this.onTechSources) {
-      this.onTechSources(data.tech_sources);
-    }
-    if (data.fact_check && this.onFactCheckResult) {
-      this.onFactCheckResult(data.fact_check);
-    }
-    if (data.briefing && this.onBriefingData) {
-      this.onBriefingData(data.briefing);
+    // Side panels are extras: a rendering bug in one must never swallow the spoken reply.
+    try {
+      if (data.tech_intent && this.onTechIntent) {
+        this.onTechIntent(data.tech_intent);
+      }
+      if (data.tech_sources && this.onTechSources) {
+        this.onTechSources(data.tech_sources);
+      }
+      if (data.fact_check && this.onFactCheckResult) {
+        this.onFactCheckResult(data.fact_check);
+      }
+      if (data.briefing && this.onBriefingData) {
+        this.onBriefingData(data.briefing);
+      }
+    } catch (err) {
+      console.error('[VoiceClient] Could not render research panels:', err);
     }
     if (data.text_response && this.onTextResponse) {
       this.onTextResponse(data.text_response);
@@ -482,6 +501,7 @@ class VoiceWebSocketClient {
   }
 
   interrupt() {
+    clearTimeout(this.turnTimer);
     audioEngine.stopPlayback();
     if (this.httpTurnAbortController) {
       try {
@@ -497,6 +517,7 @@ class VoiceWebSocketClient {
   }
 
   disconnect() {
+    clearTimeout(this.turnTimer);
     this.isManualDisconnect = true;
     this.useHttpFallback = false;
     this.cleanupSocket();

@@ -73,6 +73,13 @@ class TechClassifier:
         r"^define ([a-z0-9_-]+(?:\s+[a-z0-9_-]+){0,2})\??$",
     ]
 
+    # Greetings such as "what's up today" are small talk, not a request for today's news.
+    SMALL_TALK_PATTERN = (
+        r"^(?:(?:hey|hi|hello|yo)\s+)?(?:nore\s+)?"
+        r"(?:what'?s\s*up|what\s+is\s+up|whats+up|wass?up|sup|how\s+are\s+you(?:\s+doing)?|how'?s\s+it\s+going)"
+        r"(?:\s+(?:nore|today|now|right\s+now|man|bro|buddy))*$"
+    )
+
     BRIEFING_TRIGGERS = [
         "briefing", "roundup", "round-up", "digest", "tech news", "catch me up",
         "what happened today", "what's happening today", "biggest stories", "top stories",
@@ -163,6 +170,9 @@ class TechClassifier:
         return primary, all_active, matched_entities
 
     def _detect_time_sensitivity(self, clean: str, lower: str) -> Tuple[bool, Optional[str]]:
+        if re.match(self.SMALL_TALK_PATTERN, re.sub(r"[^\w\s']", " ", lower.replace("’", "'")).strip()):
+            return False, None
+
         # Detect explicit time frame
         time_frame = None
         if "today" in lower:

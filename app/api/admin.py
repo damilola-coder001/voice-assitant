@@ -186,8 +186,11 @@ async def list_audit_logs(
     return result.scalars().all()
 
 @router.get("/health", response_model=SystemHealthResponse)
-async def system_health_check(db: AsyncSession = Depends(get_db)):
-    """Public or internal health probe verifying DB and external service connectivity."""
+async def system_health_check(
+    admin: User = Depends(require_admin_or_owner),
+    db: AsyncSession = Depends(get_db),
+):
+    """Admin health probe verifying DB and external service connectivity."""
     db_status = "healthy"
     try:
         await db.execute(select(1))

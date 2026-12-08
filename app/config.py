@@ -1,7 +1,15 @@
+import hashlib
 import os
+import secrets
 from typing import List, Optional
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# Values published in this repository, so anyone can sign tokens with them.
+PUBLIC_JWT_SECRETS = {
+    "test_jwt_secret_key_12345678901234567890123456789012",
+    "generate_a_secure_random_64_character_hex_key_here_for_production",
+}
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -33,26 +41,16 @@ class Settings(BaseSettings):
 
     # Authentication & JWT
     JWT_SECRET_KEY: str = Field(
-        default="test_jwt_secret_key_12345678901234567890123456789012",
-        description="Secret key for signing JWT tokens",
+        default="",
+        description="Secret key for signing JWT tokens (32+ characters)",
     )
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
 
     # Initial Owner Credentials (Secured First-Run)
-    OWNER_INITIAL_EMAIL: Optional[str] = "owner@nore.ai"
-    OWNER_INITIAL_PASSWORD: Optional[str] = "NoreOwner#2026!Master"
-
-    # Access Control & RBAC Configuration
-    ENABLE_RBAC: bool = Field(
-        default=False,
-        description="Enable role-based access control restrictions. When False (dormant), all authenticated users have access without role hierarchy gating.",
-    )
-    ENABLE_AUTH: bool = Field(
-        default=False,
-        description="Enable authentication barrier. When False (dormant), guest access is enabled automatically for instant testing without login.",
-    )
+    OWNER_INITIAL_EMAIL: Optional[str] = None
+    OWNER_INITIAL_PASSWORD: Optional[str] = None
 
     # Database
     DATABASE_URL: str = "sqlite+aiosqlite:///./voice_assistant.db"
@@ -63,6 +61,12 @@ class Settings(BaseSettings):
     # Quotas & Rate Limits
     RATE_LIMIT_REQUESTS_PER_MINUTE: int = 120
     DEFAULT_DAILY_CHARACTER_QUOTA: int = 50000
+    # ElevenLabs characters per day. Over the limit, replies are spoken by the browser voice for free.
+    GUEST_DAILY_CHARACTER_QUOTA: int = 3000      # per guest
+    IP_DAILY_CHARACTER_LIMIT: int = 6000         # per network, however many guest sessions it opens
+    PUBLIC_DAILY_CHARACTER_LIMIT: int = 20000    # all guests and ordinary users together
+    IP_TURNS_PER_MINUTE: int = 15
+    IP_TURNS_PER_DAY: int = 150
 
     # Technology Intelligence & Web Search
     BRAVE_SEARCH_API_KEY: Optional[str] = Field(default=None, description="Optional Brave Search API key")
@@ -70,6 +74,14 @@ class Settings(BaseSettings):
     TECH_SEARCH_PROVIDER: str = Field(default="auto", description="Search provider: auto, duckduckgo, brave, tavily, tech_feeds")
     TECH_SEARCH_MAX_RESULTS: int = 6
     TECH_CACHE_TTL_SECONDS: int = 600
+
+    @model_validator(mode="after")
+    def _reject_public_jwt_secret(self):
+        if len(self.JWT_SECRET_KEY) < 32 or self.JWT_SECRET_KEY in PUBLIC_JWT_SECRETS:
+            # Derived from a private key so every serverless instance agrees; random if there is none.
+            seed = self.ELEVENLABS_API_KEY or secrets.token_hex(32)
+            self.JWT_SECRET_KEY = hashlib.sha256(f"nore-jwt:{seed}".encode()).hexdigest()
+        return self
 
     @property
     def is_serverless(self) -> bool:

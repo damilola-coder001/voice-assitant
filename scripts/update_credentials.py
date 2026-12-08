@@ -3,24 +3,32 @@ Script to update credentials for Owner, Admin, and User roles,
 bump token_version to immediately invalidate all existing sessions,
 and reset failed login attempts / lockouts.
 """
+import getpass
 import os
 import sys
 sys.path.insert(0, os.path.abspath("."))
 import sqlite3
 from app.security.passwords import hash_password
 
-NEW_CREDENTIALS = {
-    "owner@nore.ai": "NoreOwner#2026!Master",
-    "admin@nore.ai": "NoreAdmin#2026!Control",
-    "user@nore.ai": "NoreUser#2026!Client",
-}
+EMAILS = ["owner@nore.ai", "admin@nore.ai", "user@nore.ai"]
+
+def prompt_credentials():
+    credentials = {}
+    for email in EMAILS:
+        password = getpass.getpass(f"New password for {email} (12+ characters, Enter to skip): ")
+        if password and len(password) < 12:
+            sys.exit("Password must be at least 12 characters. Nothing was changed.")
+        if password:
+            credentials[email] = password
+    return credentials
 
 def update_users():
+    credentials = prompt_credentials()
     conn = sqlite3.connect("voice_assistant.db")
     c = conn.cursor()
 
     print("[*] Updating credentials and invalidating active sessions in voice_assistant.db...")
-    for email, plain_pw in NEW_CREDENTIALS.items():
+    for email, plain_pw in credentials.items():
         hashed = hash_password(plain_pw)
         c.execute("""
             UPDATE users 

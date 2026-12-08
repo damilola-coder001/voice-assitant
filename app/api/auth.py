@@ -1,5 +1,6 @@
 import logging
 import secrets
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -20,9 +21,9 @@ from app.schemas.auth import (
     UserBriefResponse,
 )
 from app.schemas.user import UserRead
-from app.security.dependencies import get_current_user
+from app.security.dependencies import GUEST_EMAIL_DOMAIN, get_current_user, is_guest_email, load_token_user
 from app.security.passwords import hash_password, verify_password
-from app.security.rate_limiter import check_rate_limit
+from app.security.rate_limiter import check_rate_limit, client_ip as get_client_ip
 from app.security.tokens import create_access_token, create_refresh_token, decode_token
 from app.config import settings
 
@@ -60,6 +61,9 @@ async def register(
     """Register a new user account with default voice preferences."""
     await check_rate_limit(request, max_requests=10, window=60)
 
+    if is_guest_email(data.email.lower()):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="This email domain is reserved.")
+
     # Check if user already exists
     existing = await db.execute(select(User).where(User.email == data.email.lower()))
     if existing.scalar_one_or_none():
@@ -92,7 +96,7 @@ async def register(
     db.add(voice_pref)
 
     # Audit log
-    client_ip = request.client.host if request.client else None
+    client_ip = get_client_ip(request)
     audit = SecurityAuditLog(
         event_type="register",
         user_id=user.id,
@@ -122,61 +126,17 @@ async def register(
     )
 
 @router.post("/guest", response_model=TokenResponse)
-async def guest_login(
-    request: Request,
-    db: AsyncSession = Depends(get_db),
-):
+async def guest_login(request: Request):
     """
-    Instant guest session for testing and demo modes.
-    Bypasses login forms and issues a ready-to-use testing token.
+    Instant guest session: no login form. Every guest gets a private identity, which
+    load_token_user stores on first use.
     """
-    guest_email = "guest@nore.ai"
-    user = None
-    try:
-        result = await db.execute(
-            select(User).where(User.email == guest_email).options(selectinload(User.voice_preference))
-        )
-        user = result.scalar_one_or_none()
+    await check_rate_limit(request, max_requests=10, window=60)
+    await check_rate_limit(request, max_requests=100, window=86400, key_suffix="day")
 
-        if not user:
-            user = User(
-                email=guest_email,
-                hashed_password=hash_password("GuestTestingSecret2026!#"),
-                full_name="Guest Tester",
-                role=RoleEnum.USER,
-                status="active",
-                is_active=True,
-                daily_character_quota=5000000,
-                token_version=1,
-            )
-            db.add(user)
-            await db.flush()
-
-            pref = UserVoicePreference(
-                user_id=user.id,
-                preferred_voice_id=settings.ELEVENLABS_DEFAULT_VOICE_ID,
-                preferred_model_id=settings.ELEVENLABS_DEFAULT_MODEL_ID,
-                preferred_voice_name="Roger",
-            )
-            db.add(pref)
-            await db.commit()
-            await db.refresh(user)
-    except Exception as e:
-        logger.debug(f"Guest DB user creation note: {e}")
-
-    user_id = user.id if user else 1
-    access_token = create_access_token(
-        user_id=user_id,
-        email=guest_email,
-        role="user",
-        token_version=1,
-    )
-    refresh_token = create_refresh_token(
-        user_id=user_id,
-        email=guest_email,
-        role="user",
-        token_version=1,
-    )
+    guest_email = f"{uuid.uuid4().hex}@{GUEST_EMAIL_DOMAIN}"
+    access_token = create_access_token(user_id=0, email=guest_email, role="user")
+    refresh_token = create_refresh_token(user_id=0, email=guest_email, role="user")
 
     return TokenResponse(
         access_token=access_token,
@@ -184,9 +144,9 @@ async def guest_login(
         token_type="bearer",
         expires_in=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
         user=UserBriefResponse(
-            id=user_id,
+            id=0,
             email=guest_email,
-            full_name="Guest Tester",
+            full_name="Guest",
             role="user",
             is_active=True,
         ),
@@ -201,7 +161,7 @@ async def login(
     """Authenticate user with email and password, progressive lockout, and issue JWT tokens."""
     await check_rate_limit(request, max_requests=15, window=60)
 
-    client_ip = request.client.host if request.client else None
+    client_ip = get_client_ip(request)
     user_agent = request.headers.get("user-agent")
     now = datetime.now(timezone.utc)
 
@@ -293,9 +253,7 @@ async def refresh_tokens(
             detail="Invalid or expired refresh token",
         )
 
-    user_id = int(payload.sub)
-    result = await db.execute(select(User).where(User.id == user_id))
-    user = result.scalar_one_or_none()
+    user = await load_token_user(db, payload)
 
     if not user or not user.is_active or user.status == "suspended":
         raise HTTPException(
@@ -357,7 +315,6 @@ async def request_password_reset(
     result = await db.execute(select(User).where(User.email == data.email.lower()))
     user = result.scalar_one_or_none()
 
-    reset_token = None
     if user:
         reset_token = secrets.token_urlsafe(32)
         user.password_reset_token = reset_token
@@ -374,13 +331,10 @@ async def request_password_reset(
         await db.commit()
 
     # Generic return message to prevent user enumeration
-    response_payload = {
+    # shortcut: no mail service is configured, so the token stays in the database; email it when one is added.
+    return {
         "message": "If an account with that email exists, reset instructions have been generated."
     }
-    if (settings.DEBUG or settings.APP_ENV in ("development", "test")) and reset_token:
-        response_payload["debug_reset_token"] = reset_token
-
-    return response_payload
 
 @router.post("/password-reset/confirm")
 async def confirm_password_reset(

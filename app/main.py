@@ -23,7 +23,7 @@ app = FastAPI(
 )
 
 try:
-    from sqlalchemy import select
+    from sqlalchemy import select, update
     from app.api import api_router
     from app.config import settings
     from app.database import AsyncSessionLocal, Base, engine, ensure_db_initialized, register_db_init_hook
@@ -72,16 +72,10 @@ try:
             email = (settings.OWNER_INITIAL_EMAIL or "").strip().lower()
             password = (settings.OWNER_INITIAL_PASSWORD or "").strip()
 
-            if email:
-                existing_res = await db.execute(select(User).where(User.email == email))
-                existing_user = existing_res.scalars().first()
-                if existing_user:
-                    existing_user.role = RoleEnum.OWNER
-                    existing_user.status = "active"
-                    existing_user.is_active = True
-                    await db.commit()
-                    logger.info(f"Existing account elevated to platform Owner: {email}")
-                    return
+            if email and (await db.execute(select(User).where(User.email == email))).scalars().first():
+                # Registration does not verify email, so a matching address is not proof of ownership.
+                logger.error("Owner email is already used by a non-owner account; Owner not created.")
+                return
 
             if email and len(password) >= 12:
                 logger.info(f"Initializing platform Owner principal: {email}")
@@ -130,6 +124,11 @@ try:
                         )
                     except Exception:
                         pass
+
+        async with AsyncSessionLocal() as db:
+            # Retire the old guest account everyone shared: its password is public.
+            await db.execute(update(User).where(User.email == "guest@nore.ai").values(is_active=False))
+            await db.commit()
 
         await seed_initial_owner()
 

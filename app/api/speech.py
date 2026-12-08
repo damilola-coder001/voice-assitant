@@ -4,7 +4,7 @@ import time
 from typing import Optional
 from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile, status
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -15,7 +15,7 @@ from app.models.conversation import ConversationSession, Message
 from app.models.user import User
 from app.schemas.voice import TTSRequest
 from app.security.dependencies import get_current_user
-from app.security.rate_limiter import check_rate_limit
+from app.security.rate_limiter import check_voice_call, client_ip
 from app.services.conversational import conversational_engine
 from app.services.elevenlabs import (
     ElevenLabsError,
@@ -33,7 +33,7 @@ router = APIRouter(prefix="/speech", tags=["Speech"])
 
 
 class VoiceTurnRequest(BaseModel):
-    text: str
+    text: str = Field(..., max_length=4000)
     session_id: Optional[int] = None
     persona_id: Optional[str] = "executive"
     voice_id: Optional[str] = None
@@ -51,16 +51,7 @@ async def text_to_speech(
     Synthesize text to speech using ElevenLabs with streaming audio response.
     Enforces user daily character quota and logs usage.
     """
-    await check_rate_limit(request, max_requests=60, window=60)
-
-    char_count = len(data.text)
-    # Check user daily quota
-    has_quota = await usage_tracker.check_quota(db, current_user, requested_characters=char_count)
-    if not has_quota:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail=f"Daily character quota exceeded. Limit is {current_user.daily_character_quota} characters per day.",
-        )
+    check_voice_call(request, "tts")
 
     # Use user preferences if voice settings are not explicitly given
     voice_id = data.voice_id
@@ -74,7 +65,16 @@ async def text_to_speech(
     stability = data.voice_settings.stability if data.voice_settings else 0.5
     similarity_boost = data.voice_settings.similarity_boost if data.voice_settings else 0.75
 
+    usage = await usage_tracker.reserve(
+        db, current_user, client_ip(request), "tts_stream" if stream else "tts", len(data.text), voice_id, model_id
+    )
+    if not usage:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Daily voice quota reached.")
+
     start_time = time.time()
+
+    async def finish(status_code: int = 200):
+        await usage_tracker.finish(db, usage, int((time.time() - start_time) * 1000), status_code)
 
     try:
         if stream:
@@ -92,36 +92,10 @@ async def text_to_speech(
                 try:
                     async for chunk in generator:
                         yield chunk
-                    latency_ms = int((time.time() - start_time) * 1000)
-                    try:
-                        await usage_tracker.log_usage(
-                            db=db,
-                            user_id=current_user.id,
-                            operation="tts_stream",
-                            character_count=char_count,
-                            voice_id=voice_id,
-                            model_id=model_id,
-                            latency_ms=latency_ms,
-                            status_code=200,
-                        )
-                    except Exception:
-                        pass
-                except Exception as e:
-                    latency_ms = int((time.time() - start_time) * 1000)
-                    try:
-                        await usage_tracker.log_usage(
-                            db=db,
-                            user_id=current_user.id,
-                            operation="tts_stream",
-                            character_count=char_count,
-                            voice_id=voice_id,
-                            model_id=model_id,
-                            latency_ms=latency_ms,
-                            status_code=500,
-                        )
-                    except Exception:
-                        pass
-                    raise e
+                    await finish()
+                except Exception:
+                    await finish(500)
+                    raise
 
             return StreamingResponse(tracking_generator(), media_type="audio/mpeg")
 
@@ -133,43 +107,36 @@ async def text_to_speech(
                 stability=stability,
                 similarity_boost=similarity_boost,
             )
-            latency_ms = int((time.time() - start_time) * 1000)
-            try:
-                await usage_tracker.log_usage(
-                    db=db,
-                    user_id=current_user.id,
-                    operation="tts",
-                    character_count=char_count,
-                    voice_id=voice_id,
-                    model_id=model_id,
-                    latency_ms=latency_ms,
-                    status_code=200,
-                )
-            except Exception:
-                pass
+            await finish()
             return Response(content=audio_bytes, media_type="audio/mpeg")
 
     except ElevenLabsPermissionError as e:
+        await finish(500)
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"ElevenLabs Permission Error: {e.detail or str(e)}. Please grant required permissions to your API key.",
         )
     except ElevenLabsQuotaExceededError as e:
+        await finish(500)
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(e))
     except ElevenLabsError as e:
+        await finish(500)
         raise HTTPException(status_code=e.status_code, detail=str(e))
     except Exception as e:
+        await finish(500)
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Voice synthesis error: {str(e)}")
 
 from app.services.audio_validator import validate_audio_upload
 
 @router.post("/stt")
 async def speech_to_text(
+    request: Request,
     audio_file: UploadFile = File(...),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """Transcribe user spoken audio file into text with input validation."""
+    check_voice_call(request, "stt")
     audio_bytes = await validate_audio_upload(audio_file)
     start_time = time.time()
     try:
@@ -196,35 +163,30 @@ async def speech_to_text(
 
 @router.post("/sts")
 async def speech_to_speech(
+    request: Request,
     audio_file: UploadFile = File(...),
     voice_id: str = None,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """Convert input speech audio directly into target voice (Speech-to-Speech) with input validation."""
+    check_voice_call(request, "sts")
     audio_bytes = await validate_audio_upload(audio_file)
     start_time = time.time()
     target_voice = voice_id or (current_user.voice_preference.preferred_voice_id if current_user.voice_preference else None)
+    # shortcut: flat charge (about one minute of audio); measure the real duration if this is used in the UI.
+    usage = await usage_tracker.reserve(db, current_user, client_ip(request), "sts", 1000, target_voice)
+    if not usage:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Daily voice quota reached.")
     try:
         transformed_audio = await elevenlabs_service.speech_to_speech(
             audio_bytes=audio_bytes,
             voice_id=target_voice,
         )
-        latency_ms = int((time.time() - start_time) * 1000)
-        try:
-            await usage_tracker.log_usage(
-                db=db,
-                user_id=current_user.id,
-                operation="sts",
-                character_count=0,
-                voice_id=target_voice,
-                latency_ms=latency_ms,
-                status_code=200,
-            )
-        except Exception as log_err:
-            logger.debug(f"STS usage log note: {log_err}")
+        await usage_tracker.finish(db, usage, int((time.time() - start_time) * 1000))
         return Response(content=transformed_audio, media_type="audio/mpeg")
     except Exception as e:
+        await usage_tracker.finish(db, usage, int((time.time() - start_time) * 1000), 500)
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Speech to speech failed: {str(e)}")
 
 
@@ -240,7 +202,7 @@ async def process_voice_turn_http(
     where persistent WebSockets are unavailable. Executes the full NORE
     Technology Intelligence + Conversational + TTS pipeline in a single turn.
     """
-    await check_rate_limit(request, max_requests=60, window=60)
+    check_voice_call(request, "turn")
     user_text = (payload.text or "").strip()
     if not user_text:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Text is required")
@@ -279,12 +241,12 @@ async def process_voice_turn_http(
             session = s_res.scalar_one()
         except Exception as e:
             logger.debug(f"Session DB persistence note (stateless mode): {e}")
-            session = ConversationSession(id=1, user_id=current_user.id, title=user_text[:40], persona_id=persona_id)
+            session = ConversationSession(user_id=current_user.id, title=user_text[:40], persona_id=persona_id)
 
     user_msg_id = 1
     try:
         user_msg = Message(
-            session_id=session.id or 1,
+            session_id=session.id,
             role="user",
             content=user_text,
             characters_count=len(user_text),
@@ -381,13 +343,13 @@ async def process_voice_turn_http(
     fallback_reason = None
     fallback_message = None
 
-    has_quota = True
-    try:
-        has_quota = await usage_tracker.check_quota(db, current_user, requested_characters=char_count)
-    except Exception:
-        has_quota = True
+    usage = None
+    if settings.ELEVENLABS_API_KEY:
+        usage = await usage_tracker.reserve(
+            db, current_user, client_ip(request), "http_voice_turn", char_count, target_voice
+        )
 
-    if has_quota and settings.ELEVENLABS_API_KEY:
+    if usage:
         try:
             pcm_chunks = []
             async for chunk in elevenlabs_service.stream_text_to_speech(
@@ -404,21 +366,23 @@ async def process_voice_turn_http(
                 raw_pcm += b"\x00"
             if raw_pcm:
                 audio_b64 = base64.b64encode(raw_pcm).decode("ascii")
+            await usage_tracker.finish(db, usage, int((time.time() - start_time) * 1000))
         except Exception as e:
             logger.warning(f"HTTP turn TTS fallback triggered: {e}")
+            await usage_tracker.finish(db, usage, int((time.time() - start_time) * 1000), 500)
             fallback_mode = "browser_speech"
             fallback_reason = "tts_error"
             fallback_message = "Using browser voice synthesis."
     else:
         fallback_mode = "browser_speech"
-        fallback_reason = "no_api_key" if not settings.ELEVENLABS_API_KEY else "quota_exceeded"
+        fallback_reason = "no_api_key" if not settings.ELEVENLABS_API_KEY else "daily_limit"
         fallback_message = "Using browser voice synthesis."
 
     latency_ms = int((time.time() - start_time) * 1000)
     assistant_msg_id = 2
     try:
         assistant_msg = Message(
-            session_id=session.id or 1,
+            session_id=session.id,
             role="assistant",
             content=full_reply_text,
             characters_count=char_count,
@@ -432,7 +396,7 @@ async def process_voice_turn_http(
         pass
 
     return {
-        "session_id": session.id if session else 1,
+        "session_id": session.id,
         "user_message_id": user_msg_id,
         "message_id": assistant_msg_id,
         "text_response": full_reply_text,

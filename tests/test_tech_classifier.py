@@ -93,3 +93,13 @@ def test_explanation_level_detection(classifier):
 
     res_default = classifier.classify("Explain database indexing")
     assert res_default.explanation_level == ExplanationLevel.INTERMEDIATE
+
+@pytest.mark.parametrize("query,search", [
+    ("whatsup today", False),
+    ("What's up today?", False),
+    ("hey nore, how are you doing today?", False),
+    ("what's up with OpenAI today", True),
+    ("what's happening today", True),
+])
+def test_small_talk_is_not_searched(query, search):
+    assert TechClassifier().classify(query).requires_search is search

@@ -10,7 +10,7 @@ async def test_full_user_experience():
     print("=== Step 1: User Login ===")
     req = urllib.request.Request(
         f"{BASE_HTTP}/api/auth/login",
-        data=json.dumps({"email": "user@nore.ai", "password": "NoreUser#2026!Client"}).encode(),
+        data=json.dumps({"email": "user@nore.ai", "password": "REDACTED"}).encode(),
         headers={"Content-Type": "application/json"}
     )
     with urllib.request.urlopen(req) as resp:
